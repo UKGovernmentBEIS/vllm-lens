@@ -364,6 +364,63 @@ def _apply_steering(
                 target[rel] = target[rel] + v * cfg.scale
 
 
+def _batch_layout(
+    runner: Any, attn_metadata: Any = None, layer_name: str | None = None
+) -> tuple[list[int], list[int]] | None:
+    """Where each scheduled request sits in this forward pass.
+
+    Returns ``(query_start_loc, abs_starts)``: ``query_start_loc`` has
+    ``num_reqs + 1`` batch offsets (request ``i`` owns rows
+    ``query_start_loc[i]:query_start_loc[i + 1]`` of the flattened hidden
+    states) and ``abs_starts[i]`` is the absolute sequence position of request
+    ``i``'s first scheduled token.
+
+    Both come from the model runner's own CPU-side buffers, the ones vLLM uses
+    to build ``positions`` (``positions = num_computed_tokens + arange``), so
+    they do not depend on the attention backend and need no GPU sync.  The
+    attention metadata is only a fallback: backends differ in what it carries
+    (FlashInfer / TRT-LLM metadata, the default on Blackwell, has no
+    ``query_start_loc`` at all), and it is a dict keyed by layer name, which
+    has no ``seq_lens`` attribute of its own.
+    """
+    num_reqs = runner.input_batch.num_reqs
+    qsl_buf = getattr(runner, "query_start_loc", None)
+    computed = getattr(runner.input_batch, "num_computed_tokens_cpu", None)
+    if qsl_buf is not None and hasattr(qsl_buf, "np") and computed is not None:
+        return (
+            [int(x) for x in qsl_buf.np[: num_reqs + 1]],
+            [int(x) for x in computed[:num_reqs]],
+        )
+
+    # Fallback: read the attention metadata.
+    if isinstance(attn_metadata, list):
+        attn_metadata = attn_metadata[0] if attn_metadata else None
+    if attn_metadata is None:
+        return None
+    metas = (
+        list(attn_metadata.values())
+        if isinstance(attn_metadata, dict)
+        else [attn_metadata]
+    )
+    if isinstance(attn_metadata, dict) and layer_name in attn_metadata:
+        metas.insert(0, attn_metadata[layer_name])
+    for meta in metas:
+        qsl = getattr(meta, "query_start_loc", None)
+        if qsl is None:
+            continue
+        qsl_list = [int(x) for x in qsl[: num_reqs + 1].tolist()]
+        seq_lens = getattr(meta, "seq_lens", None)
+        if seq_lens is not None:
+            abs_starts = [
+                int(seq_lens[i]) - (qsl_list[i + 1] - qsl_list[i])
+                for i in range(num_reqs)
+            ]
+        else:
+            abs_starts = [0] * num_reqs
+        return qsl_list, abs_starts
+    return None
+
+
 def _hook_inner(
     extension: HiddenStatesExtension,
     layer_idx: int,
@@ -388,21 +445,15 @@ def _hook_inner(
         attn_metadata = attn_metadata[0]
         if attn_metadata is None:
             return None
-    # Hybrid models (e.g. Qwen3-Next with GatedDeltaNet) have multiple
-    # attention metadata entries — some (like GDNAttentionMetadata) lack
-    # query_start_loc.  Find one that has it.
-    query_start_loc: Int[torch.Tensor, "num_reqs_plus1"] | None = None  # type: ignore[reportUndefinedVariable]
-    for _meta in attn_metadata.values():
-        if hasattr(_meta, "query_start_loc"):
-            query_start_loc = getattr(_meta, "query_start_loc")
-            break
-    if query_start_loc is None:
+    layout = _batch_layout(runner, attn_metadata)
+    if layout is None:
         logger.warning(
-            "No attention metadata with query_start_loc found "
-            "(keys: %s). Skipping hook for this step.",
-            list(attn_metadata.keys()),
+            "vllm-lens: cannot locate requests in the batch (attention metadata "
+            "keys: %s). Skipping hooks and steering for this step.",
+            list(attn_metadata.keys()) if isinstance(attn_metadata, dict) else type(attn_metadata),
         )
         return None
+    query_start_loc, abs_starts = layout
 
     # --- Phase 1: detect steering requests --------------------------
     per_req_steering: list[list[SteeringVector]] = []
@@ -434,23 +485,13 @@ def _hook_inner(
             target = modified_output
             norm_ref = target
 
-        # Retrieve seq_lens for absolute position calculation.
-        # seq_lens may be a tensor or a list depending on vLLM version.
-        seq_lens: Any = getattr(attn_metadata, "seq_lens", None)
-
         for i in range(num_reqs):
             if not per_req_steering[i]:
                 continue
-            start = int(query_start_loc[i].item())
-            end = int(query_start_loc[i + 1].item())
-            n_query = end - start
+            start = query_start_loc[i]
+            end = query_start_loc[i + 1]
             # Absolute position of the first token in this forward pass
-            if seq_lens is not None:
-                sl = seq_lens[i]
-                sl_val = sl.item() if isinstance(sl, torch.Tensor) else int(sl)
-                abs_start = int(sl_val - n_query)
-            else:
-                abs_start = 0  # fallback: treat as prefill from position 0
+            abs_start = abs_starts[i]
             _apply_steering(
                 per_req_steering[i], layer_idx, target, start, end, abs_start, norm_ref
             )
@@ -527,8 +568,8 @@ def _hook_inner(
             if not (persistent_hooks or per_req_hooks[i]):
                 continue
             req_id = req_ids[i]
-            start = int(query_start_loc[i].item())
-            end = int(query_start_loc[i + 1].item())
+            start = query_start_loc[i]
+            end = query_start_loc[i + 1]
             # Persistent hooks fire first (base layer); per-request hooks
             # see the persistent-modified state.
             _run_post_category(
@@ -578,8 +619,8 @@ def _hook_inner(
             ):
                 continue
 
-            start = query_start_loc[i].item()
-            end = query_start_loc[i + 1].item()
+            start = query_start_loc[i]
+            end = query_start_loc[i + 1]
             activation: Float[torch.Tensor, "seq_len hidden_dim"] = hidden_states[  # type: ignore[reportUndefinedVariable]
                 start:end
             ].cpu()
@@ -621,13 +662,14 @@ def _pre_hook_inner(
         attn_metadata = attn_metadata[0]
         if attn_metadata is None:
             return None
-    query_start_loc: torch.Tensor | None = None
-    for _meta in attn_metadata.values():
-        if hasattr(_meta, "query_start_loc"):
-            query_start_loc = getattr(_meta, "query_start_loc")
-            break
-    if query_start_loc is None:
+    layout = _batch_layout(runner, attn_metadata)
+    if layout is None:
+        logger.warning(
+            "vllm-lens: cannot locate requests in the batch; skipping pre-hooks "
+            "for this step."
+        )
         return None
+    query_start_loc, _ = layout
 
     # Pre-hooks share the same context stores as post-hooks, keyed by the
     # hook's position in its category list.  A hook at a given position is
@@ -678,8 +720,8 @@ def _pre_hook_inner(
         if not any(h.pre for h in persistent_hooks) and not any(h.pre for h in per_req):
             continue
 
-        start = int(query_start_loc[i].item())
-        end = int(query_start_loc[i + 1].item())
+        start = query_start_loc[i]
+        end = query_start_loc[i + 1]
         _run_pre_category(
             persistent_hooks, extension._persistent_hook_contexts, req_id, start, end
         )
@@ -793,23 +835,11 @@ def _qk_hook_inner(
     if attn_metadata is None:
         _warn_qk_skipped(extension, "forward context carries no attn_metadata")
         return
-    # attn_metadata is keyed by layer name — prefer this layer's own entry,
-    # falling back to the first entry with query_start_loc (hybrid models).
-    query_start_loc: torch.Tensor | None = None
-    if isinstance(attn_metadata, dict):
-        meta = attn_metadata.get(getattr(attn_module, "layer_name", ""))
-        if meta is not None and hasattr(meta, "query_start_loc"):
-            query_start_loc = getattr(meta, "query_start_loc")
-        else:
-            for _meta in attn_metadata.values():
-                if hasattr(_meta, "query_start_loc"):
-                    query_start_loc = getattr(_meta, "query_start_loc")
-                    break
-    else:
-        query_start_loc = getattr(attn_metadata, "query_start_loc", None)
-    if query_start_loc is None:
-        _warn_qk_skipped(extension, "attn_metadata has no query_start_loc")
+    layout = _batch_layout(runner, attn_metadata, getattr(attn_module, "layer_name", None))
+    if layout is None:
+        _warn_qk_skipped(extension, "cannot locate requests in the batch")
         return
+    query_start_loc, _ = layout
 
     req_ids = runner.input_batch.req_ids
 
@@ -843,8 +873,8 @@ def _qk_hook_inner(
         if isinstance(output_qk, list) and layer_idx not in output_qk:
             continue
 
-        start = int(query_start_loc[i].item())
-        end = int(query_start_loc[i + 1].item())
+        start = query_start_loc[i]
+        end = query_start_loc[i + 1]
 
         if req_id not in extension._captured_qk:
             extension._captured_qk[req_id] = {}
