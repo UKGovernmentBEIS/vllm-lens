@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Steering / hooks / activations: Locate each request in the batch from the model runner's own buffers (`query_start_loc`, `num_computed_tokens`) instead of the attention metadata. Previously, with attention backends whose metadata has no `query_start_loc` — **FlashInfer / TRT-LLM, vLLM's default on Blackwell (B200) GPUs** — every hook returned early with only a log warning: steering vectors and hooks were **silently not applied** and `output_residual_stream` came back empty.
+- Steering: Fixed position-indexed steering (`position_indices`, or per-position `activations`) on decode steps and later prefill chunks. The absolute position of a request's first scheduled token was read from `attn_metadata.seq_lens`, but `attn_metadata` is a per-layer dict with no such attribute, so it always fell back to 0: on every decode step the position-0 vectors were re-applied to the newly generated token. Broadcast (single-vector) steering was unaffected.
+
 ## v1.3.0 (2 October 2026)
 
 - Compatibility: Pin vLLM to the GPU-validated **0.30.0** release, with V1/eager execution. Add CPU regression CI and reproducible Slurm smoke/TP/PP suites; FP32 reference parity retains the 0.01 threshold and BF16 functional checks remain. See `docs/compatibility.md` for exact environments and coverage. (#39, #41)
